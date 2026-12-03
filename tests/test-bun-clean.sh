@@ -3,8 +3,9 @@
 # payload layouts `bun build --compile` has used (the writable PT_LOAD grown
 # over the payload; PT_BUN_PAYLOAD with its pieces), checked field by field by
 # the fixture that wrote the image.  Also: the report names the layout, an
-# ahead-of-time compiled payload refuses --extract, and an image without a
-# payload refuses --clean.
+# ahead-of-time compiled payload refuses --extract, an image without a
+# payload refuses --clean, and another machine's image (aarch64) is read by
+# its section name and refuses --clean and --natives.
 set -eu
 if test "$(uname)" != Linux; then
     exit 77
@@ -48,4 +49,25 @@ test "$status" = 1 && grep -q '.bun section not found' none.err && ! test -e non
 "$BUN_GRAPH" section.elf --natives --clean x 2> modes.err && exit 1
 grep -q 'separate modes' modes.err
 
-echo "bun_graph --clean: both payload layouts; ahead-of-time code refused; no payload refused"
+# Another machine's image: the section fixture with e_machine = EM_AARCH64
+# (183), as the Android build of Claude Code hands over.  The report and
+# --extract find the payload by the section name, where the x86-64 report
+# finds it; --clean and --natives are x86-64's and say so.
+cp section.elf other.elf
+printf '\267\000' | dd of=other.elf bs=1 seek=18 conv=notrunc 2> /dev/null
+"$BUN_GRAPH" section.elf > native.out 2> native.err || true
+"$BUN_GRAPH" other.elf > other.out 2> other.err || true
+grep '^\.bun section: ' native.out > native.line
+grep '^\.bun section: ' other.out > other.line && cmp -s native.line other.line &&
+    ! grep -q 'x86-64' other.err && ! grep -q '^payload layout' other.out || {
+    echo "another machine's image must be read by its section name:" >&2; cat other.out other.err >&2; exit 1; }
+status=0
+"$BUN_GRAPH" other.elf --clean other.clean 2> other-clean.err || status=$?
+test "$status" = 1 && grep -q 'x86-64' other-clean.err && ! test -e other.clean || {
+    echo "another machine's image must refuse --clean (status $status):" >&2; cat other-clean.err >&2; exit 1; }
+status=0
+"$BUN_GRAPH" other.elf --natives > /dev/null 2> other-natives.err || status=$?
+test "$status" = 2 && grep -q 'x86-64' other-natives.err || {
+    echo "another machine's image must refuse --natives (status $status):" >&2; cat other-natives.err >&2; exit 1; }
+
+echo "bun_graph --clean: both payload layouts; ahead-of-time code refused; no payload refused; another machine by section name"

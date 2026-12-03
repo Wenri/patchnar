@@ -70,6 +70,13 @@ static bool isElf32(const FileContents& fc) {
     return fc->size() > EI_CLASS && (*fc)[EI_CLASS] == ELFCLASS32;
 }
 
+// A little-endian x86-64 ELF64 file: what elf64::Image parses and --natives scans.
+static bool isX86_64Elf64(const FileContents& fc) {
+    const auto& bytes = *fc;
+    return !isElf32(fc) && bytes.size() >= 20 && bytes[EI_DATA] == ELFDATA2LSB &&
+           (bytes[18] | (bytes[19] << 8)) == EM_X86_64;
+}
+
 // Find the .bun section using patchelf's ElfFile (handles endianness + bounds checks)
 template<class ElfFileType>
 static bool findBunSection(FileContents fc, BunSection& out) {
@@ -401,8 +408,7 @@ static bool findTextSection(FileContents fc, size_t& off, size_t& size, uint64_t
 
 static int printNatives(FileContents fc) {
     const auto& bytes = *fc;
-    if (isElf32(fc) || bytes.size() < 20 || bytes[EI_DATA] != ELFDATA2LSB ||
-        (bytes[18] | (bytes[19] << 8)) != EM_X86_64) {
+    if (!isX86_64Elf64(fc)) {
         fprintf(stderr, "--natives requires a little-endian x86-64 ELF64 executable\n");
         return 2;
     }
@@ -987,11 +993,12 @@ int main(int argc, char** argv) {
     if (natives) return printNatives(fileContents);
     if (clean) return elf64::cleanRuntime(fileContents, clean_path.c_str());
 
-    // The payload: by its segment or section on little-endian ELF64 (where
-    // --clean works too), by the section name elsewhere.
+    // The payload: by its segment or section on little-endian x86-64 ELF64
+    // (what elf64::Image parses, where --clean works too), by the section name
+    // elsewhere: an aarch64 image, as the Android build of Claude Code reads.
     BunSection bun;
     bool found;
-    if (isElf32(fileContents) || fileContents->size() <= EI_DATA || (*fileContents)[EI_DATA] != ELFDATA2LSB) {
+    if (!isX86_64Elf64(fileContents)) {
         found = isElf32(fileContents)
             ? findBunSection<ElfFile32>(fileContents, bun)
             : findBunSection<ElfFile64>(fileContents, bun);
