@@ -14,6 +14,7 @@
 #include "patchelf.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdarg>
 #include <cstddef>
 #include <cstring>
@@ -28,6 +29,8 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 // Source-highlight's language map and inference, to tell what a file is
@@ -64,6 +67,32 @@ static std::map<std::string, std::string> pathMappings;
 // installationDir) — no symlink hop needed at runtime for interp/RPATH.
 // e.g. "/data/data/a.x/@/xyz...bash-5.2" -> "/data/data/a.x/files/usr/nix/store/def...-bash-5.2"
 static std::map<std::string, std::string> realPathMappings;
+
+// The store paths among layer 1's OLD, by hash.  A hash is told the way Nix
+// tells a reference: 32 characters of its base-32 alphabet, wherever they
+// stand.  Filled from the two tables above once the options are read.
+static constexpr std::string_view STORE_DIR = "/nix/store/";
+static constexpr size_t HASH_LEN = 32;
+
+struct MappedPath {
+    std::string name;     // what follows the hash: "-bash-5.2"
+    std::string alias;    // layer 1's NEW, as long as STORE_DIR + hash + name
+    std::string newBase;  // "<hash><name>" of the path NEW stands for, if known
+};
+
+struct StringHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view s) const { return std::hash<std::string_view>{}(s); }
+};
+static std::unordered_map<std::string, MappedPath, StringHash, std::equal_to<>> mappedPaths;
+
+// Layer 1 pairs whose OLD is not a store path: these are searched for.
+static std::vector<std::pair<std::string, std::string>> otherMappings;
+
+// "<hash><name>" of the mapped paths whose new name is of another length
+// (glibc, replaced by the Android one), to what replaces it where a text
+// may change length.
+static std::map<std::string, std::string> renamedPaths;
 
 
 // Extensions to skip entirely (don't even call source-highlight)
@@ -188,19 +217,121 @@ static bool applyMappings(std::string& str,
     return modified;
 }
 
-// Apply path mappings to content (byte-level find-and-replace).
-// Requires OLD and NEW full paths to be the same length so binary offsets
-// (ELF `.rodata` strings, etc.) stay stable.
+static bool isHashChar(unsigned char c)
+{
+    static const auto alphabet = [] {
+        std::array<bool, 256> is{};
+        for (unsigned char ch : std::string_view("0123456789abcdfghijklmnpqrsvwxyz"))
+            is[ch] = true;
+        return is;
+    }();
+    return alphabet[c];
+}
+
+// The hash of "/nix/store/<hash>-<name>...", or nothing for another text.
+static std::string_view storeHash(std::string_view path)
+{
+    if (!path.starts_with(STORE_DIR) || path.size() <= STORE_DIR.size() + HASH_LEN
+        || path[STORE_DIR.size() + HASH_LEN] != '-')
+        return {};
+    auto hash = path.substr(STORE_DIR.size(), HASH_LEN);
+    return std::all_of(hash.begin(), hash.end(), isHashChar) ? hash : std::string_view{};
+}
+
+// Sort layer 1 into the store paths, found by their hash, and the rest.
+static void indexMappings()
+{
+    for (const auto& [oldPath, newPath] : pathMappings) {
+        auto hash = storeHash(oldPath);
+        if (hash.empty() || oldPath.find('/', STORE_DIR.size()) != std::string::npos) {
+            otherMappings.emplace_back(oldPath, newPath);
+            continue;
+        }
+
+        // The path NEW stands for is itself, or what layer 2 makes of it.
+        auto real = realPathMappings.find(newPath);
+        std::string_view target = real != realPathMappings.end() ? real->second : newPath;
+        auto store = target.rfind(STORE_DIR);
+        std::string newBase;
+        if (store != target.npos && !storeHash(target.substr(store)).empty()) {
+            newBase = target.substr(store + STORE_DIR.size());
+        }
+
+        std::string oldBase = oldPath.substr(STORE_DIR.size());
+        if (!newBase.empty() && newBase.size() != oldBase.size()) {
+            renamedPaths.emplace(oldBase, newBase);
+        }
+        mappedPaths.emplace(hash, MappedPath{
+            .name = oldBase.substr(HASH_LEN),
+            .alias = newPath,
+            .newBase = std::move(newBase),
+        });
+    }
+}
+
+// Rewrite every mapped store path in a buffer, in place.  The search is the
+// one Nix makes for references, so nothing it leaves is a reference to a
+// mapped path: a window holding a character outside the alphabet holds no
+// hash, and is skipped up to that character.
+//
+// "/nix/store/<hash><name>" becomes the alias, which layer 2 or the kernel
+// takes on to the patched path.  A hash in other company is replaced by
+// the patched path's own, with the name where that is of the same length:
+// a relative symlink "../../<hash><name>/lib/x.so", "nix/store/..." without
+// its first slash in a .pyc, a directory named after the path.
+static bool rewriteHashes(char* data, size_t size)
+{
+    bool modified = false;
+    if (mappedPaths.empty()) return modified;
+
+    for (size_t i = 0; i + HASH_LEN <= size;) {
+        size_t j = HASH_LEN;
+        while (j > 0 && isHashChar(data[i + j - 1])) --j;
+        if (j > 0) {
+            i += j;
+            continue;
+        }
+
+        auto found = mappedPaths.find(std::string_view(data + i, HASH_LEN));
+        if (found == mappedPaths.end()) {
+            ++i;
+            continue;
+        }
+        const MappedPath& path = found->second;
+
+        size_t baseLen = HASH_LEN + path.name.size();
+        bool named = i + baseLen <= size
+            && std::memcmp(data + i + HASH_LEN, path.name.data(), path.name.size()) == 0;
+        bool whole = named && i >= STORE_DIR.size()
+            && std::memcmp(data + i - STORE_DIR.size(), STORE_DIR.data(), STORE_DIR.size()) == 0;
+        if (whole) {
+            std::memcpy(data + i - STORE_DIR.size(), path.alias.data(), path.alias.size());
+            modified = true;
+            i += baseLen;
+            continue;
+        }
+
+        if (!path.newBase.empty()) {
+            bool sameName = named && path.newBase.size() == baseLen;
+            std::memcpy(data + i, path.newBase.data(), sameName ? baseLen : HASH_LEN);
+            modified = true;
+        }
+        i += HASH_LEN;
+    }
+    return modified;
+}
+
+// Apply layer 1 to content.  OLD and NEW are of the same length, so binary
+// offsets (ELF `.rodata` strings, etc.) stay where they are.
 static void applyPathMappings(std::vector<std::byte>& content)
 {
-    if (pathMappings.empty()) return;
+    char* data = reinterpret_cast<char*>(content.data());
+    rewriteHashes(data, content.size());
 
-    // Convert to string for easier manipulation
-    std::string str(reinterpret_cast<const char*>(content.data()), content.size());
-
-    if (applyMappings(str, pathMappings)) {
-        auto bytes = std::as_bytes(std::span(str));
-        content.assign(bytes.begin(), bytes.end());
+    for (const auto& [oldPath, newPath] : otherMappings) {
+        std::string_view view(data, content.size());
+        for (size_t pos = 0; (pos = view.find(oldPath, pos)) != view.npos; pos += newPath.size())
+            std::memcpy(data + pos, newPath.data(), newPath.size());
     }
 }
 
@@ -241,6 +372,9 @@ static std::string applyLayeredRewrite(std::string str)
 {
     applyMappings(str, pathMappings);
     applyMappings(str, realPathMappings);
+    // What is left of a mapped path is its hash in other company.
+    applyMappings(str, renamedPaths);
+    rewriteHashes(str.data(), str.size());
     return str;
 }
 
@@ -305,6 +439,14 @@ static std::string transformStorePath(std::string path)
 static std::string patchSymlink(std::string target)
 {
     return transformStorePath(std::move(target));
+}
+
+// The name of a directory entry: a package may keep files under its own
+// path, as share/gdb/auto-load/nix/store/<hash><name>/lib does.
+static std::string patchName(std::string name)
+{
+    rewriteHashes(name.data(), name.size());
+    return name;
 }
 
 // Build new RPATH from old RPATH by transforming each entry
@@ -533,6 +675,8 @@ static void showHelp(const char* progName)
               << "                       NAR content including ELF .rodata.  Format:\n"
               << "                       OLD NEW per line; OLD and NEW must have equal\n"
               << "                       full-path length (safe for byte substitution).\n"
+              << "                       Where only the hash of a store path OLD stands,\n"
+              << "                       it becomes the hash of the path NEW leads to.\n"
               << "  --real-mappings FILE Layer 2 (structural) mappings — applied after\n"
               << "                       Layer 1 on ELF interp/RPATH, NAR symlink targets,\n"
               << "                       scripts, and shebangs.  Any length OK.\n"
@@ -604,6 +748,8 @@ int main(int argc, char** argv)
         }
     }
 
+    indexMappings();
+
     debug("patchnar: prefix=%s\n", prefix.c_str());
     debug("patchnar: source-highlight-data-dir=%s\n", sourceHighlightDataDir.c_str());
     for (const auto& path : addPrefixToPaths) {
@@ -620,6 +766,7 @@ int main(int argc, char** argv)
         nar::NarProcessor processor(std::cin, std::cout);
         processor.setContentPatcher(patchContent);
         processor.setSymlinkPatcher(patchSymlink);
+        processor.setNamePatcher(patchName);
         processor.process();
 
         return 0;

@@ -297,14 +297,28 @@ void NarProcessor::process()
 {
     writeString(NAR_MAGIC);
 
-    // Simple serial processing loop
-    // TBB parallel_pipeline disabled for now due to ordering issues
+    // The names of a directory come sorted and have to leave so, or Nix
+    // refuses the archive: the last one written, per open directory.
+    std::vector<std::string> lastName;
+
     for (auto&& node : parseGen_) {
-        // Patch content
         if (node.type == NarNode::Type::RegularFile && contentPatcher_) {
             node.content = contentPatcher_(node.content, node.executable, node.path);
         } else if (node.type == NarNode::Type::Symlink && symlinkPatcher_) {
             node.target = symlinkPatcher_(std::move(node.target));
+        } else if (node.type == NarNode::Type::DirectoryStart) {
+            lastName.emplace_back();
+        } else if (node.type == NarNode::Type::DirectoryEnd) {
+            lastName.pop_back();
+        } else if (node.type == NarNode::Type::EntryStart) {
+            if (namePatcher_) {
+                node.name = namePatcher_(std::move(node.name));
+            }
+            if (node.name <= lastName.back()) {
+                throw std::runtime_error("entry '" + node.name + "' of '" + node.path
+                    + "' does not sort after '" + lastName.back() + "'");
+            }
+            lastName.back() = node.name;
         }
 
         // Write node

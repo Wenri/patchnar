@@ -34,6 +34,7 @@ namespace nar {
 using ContentPatcher = std::function<std::vector<std::byte>(
     std::span<const std::byte>, bool, const std::string&)>;
 using SymlinkPatcher = std::function<std::string(std::string)>;
+using NamePatcher = std::function<std::string(std::string)>;
 
 // ============================================================================
 // NarNode - Data node yielded by the generator
@@ -65,6 +66,7 @@ public:
 
     void setContentPatcher(ContentPatcher patcher) { contentPatcher_ = std::move(patcher); }
     void setSymlinkPatcher(SymlinkPatcher patcher) { symlinkPatcher_ = std::move(patcher); }
+    void setNamePatcher(NamePatcher patcher) { namePatcher_ = std::move(patcher); }
     void process();
 
     struct Stats {
@@ -100,6 +102,7 @@ private:
     std::ostream& out_;
     ContentPatcher contentPatcher_;
     SymlinkPatcher symlinkPatcher_;
+    NamePatcher namePatcher_;
     Stats stats_;
     std::generator<NarNode> parseGen_;
 };

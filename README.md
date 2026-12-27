@@ -114,6 +114,15 @@ The standard glibc and its Android replacement are one more pair in these
 tables. What is left as a plain `/nix/store/` path in those resizable places
 gets the installation prefix.
 
+A mapped path is found by its hash, the way Nix finds a reference: 32
+characters of its alphabet, wherever they stand. Where the hash is not part
+of a whole `/nix/store/<hash>-<name>`, the hash of the patched path is put in
+its place, with the name where that fits: a relative symlink
+`../../<hash>-<name>/lib/x.so`, a path without its first slash in a `.pyc`, a
+directory named after the package. Nothing is left that Nix would count as a
+reference to a mapped path, so a patched package never keeps the one it was
+made from alive.
+
 ### ELF Patching
 
 For regular ELF files:

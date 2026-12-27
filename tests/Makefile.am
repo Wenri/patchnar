@@ -20,6 +20,7 @@ TESTS = \
 	test-glibc-substitution.sh \
 	test-hash-mappings.sh \
 	test-symlink-patching.sh \
+	test-store-hashes.sh \
 	test-language-detection.sh \
 	test-bun-natives.sh \
 	test-bun-clean.sh
