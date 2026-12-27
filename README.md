@@ -9,7 +9,7 @@ Based on [patchelf](https://github.com/NixOS/patchelf) and uses it as a library 
 - **Streaming NAR processing**: Reads NAR from stdin, writes patched NAR to stdout
 - **ELF patching**: Modifies interpreters and RPATH for Android glibc compatibility
 - **Symlink patching**: Adds installation prefix to `/nix/store/` symlink targets
-- **Script patching**: Uses GNU Source-highlight for string-aware shebang and path patching
+- **Script patching**: Translates every store path in a shell script, the shebang's among them
 - **Path mapping**: Rewrites references to other store paths, in two layers (see below)
 
 ## Architecture
@@ -49,10 +49,10 @@ These are set at build time via `configure`:
 | Option | Description |
 |--------|-------------|
 | `--mappings FILE` | Layer 1, byte level: `OLD_PATH NEW_PATH` per line, both of the same length. Applied to all content, ELF `.rodata` included. |
-| `--real-mappings FILE` | Layer 2, structural: `OLD_PATH NEW_PATH` per line, any length. Applied after layer 1 to ELF interpreter and RPATH, symlink targets, script strings and shebangs. |
+| `--real-mappings FILE` | Layer 2, structural: `OLD_PATH NEW_PATH` per line, any length. Applied after layer 1 to ELF interpreter and RPATH, symlink targets, scripts and shebangs. |
 | `--self-mapping MAP` | The path being patched and its new one (`OLD_PATH NEW_PATH`), layer 1 only |
 | `--add-prefix-to PATH` | Path pattern to prefix in scripts, besides `/nix/var/`. Repeatable. |
-| `--add-lang LANG` | Another Source-highlight language to patch strings in, besides `sh.lang` and `zsh.lang`. Repeatable. |
+| `--add-lang LANG` | Another Source-highlight language to patch like a shell script, besides `sh.lang` and `zsh.lang`. Repeatable. |
 | `--debug` | Enable debug output |
 | `--help` | Show help with compile-time constants |
 
@@ -108,7 +108,7 @@ go through the path translation of the Android glibc.
   binaries stay as they are.
 - **Layer 2** (`--real-mappings`) then replaces that alias by the real path
   of the patched form wherever the length may change: ELF interpreter and
-  RPATH, symlink targets, strings in scripts, shebangs.
+  RPATH, symlink targets, scripts, shebangs.
 
 The standard glibc and its Android replacement are one more pair in these
 tables. What is left as a plain `/nix/store/` path in those resizable places
@@ -128,13 +128,11 @@ and adds the installation prefix.
 
 ### Script Patching
 
-For shell scripts (detected via shebang or `.sh` extension):
-1. Uses GNU Source-highlight to tokenize as shell script
-2. Only modifies paths inside string literals and comments, the shebang
-   among them (preserves code structure)
-3. Maps them through both layers, then adds the prefix to `/nix/store/` and
-   the other configured paths
-4. Applies layer 1 to the whole file
+For shell scripts (told by GNU Source-highlight's language map and
+inference: extension, shebang, mode line):
+1. Maps every path in the file through both layers, wherever it stands
+2. Adds the prefix to what is still a `/nix/store/` path and to the other
+   configured paths
 
 A file with a shebang in another language gets its shebang patched and
 layer 1.

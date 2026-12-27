@@ -30,9 +30,8 @@
 #include <string_view>
 #include <vector>
 
-// Source-highlight: shared tokenization from source_patcher + CharTranslator for path translation
+// Source-highlight's language map and inference, to tell what a file is
 #include "source_patcher.h"
-#include <boost/regex.hpp>
 
 // Configuration (compile-time constants from configure)
 static const std::string prefix = INSTALL_PREFIX;
@@ -65,61 +64,6 @@ static std::map<std::string, std::string> pathMappings;
 // installationDir) — no symlink hop needed at runtime for interp/RPATH.
 // e.g. "/data/data/a.x/@/xyz...bash-5.2" -> "/data/data/a.x/files/usr/nix/store/def...-bash-5.2"
 static std::map<std::string, std::string> realPathMappings;
-
-// Apply the two-layer mapping to a string.  Layer 1 (pathMappings,
-// byte-level, same-length: OLD -> SYMLINK) always applies.  Layer 2
-// (realPathMappings, structural, any length: SYMLINK -> REAL) applies
-// where the string can be resized (scripts, ELF sections via patchelf),
-// and takes it on to a direct real-path reference.  A SYMLINK without a
-// Layer 2 entry stays, and the kernel resolves it at runtime.
-//
-// Forward-declared here — defined after `applyMappings`.
-static std::string applyLayeredRewrite(std::string str);
-
-// Custom PreFormatter that translates Nix store paths in string literals
-// via the two-layer rewrite + installationDir prefix injection for any
-// remaining raw /nix/store/ paths.
-class NixPathTranslator : public srchilite::CharTranslator {
-public:
-    NixPathTranslator() : srchilite::CharTranslator() {}
-
-protected:
-    const std::string doPreformat(const std::string& text) override {
-        // Layer 1 + Layer 2: OLD -> SYMLINK -> REAL where possible.
-        std::string result = applyLayeredRewrite(text);
-
-        // Add installationDir prefix to any remaining /nix/store/ paths
-        // (paths not in either mapping table — e.g. cutoff packages) and
-        // /nix/var/ or other caller-supplied prefixes.
-        if (!prefix.empty()) {
-            size_t pos = 0;
-            while ((pos = result.find("/nix/store/", pos)) != std::string::npos) {
-                bool alreadyPrefixed = (pos >= prefix.length() &&
-                    result.substr(pos - prefix.length(), prefix.length()) == prefix);
-                if (!alreadyPrefixed) {
-                    result.insert(pos, prefix);
-                    pos += prefix.length();
-                }
-                pos += 11;  // Skip "/nix/store/"
-            }
-
-            for (const auto& pattern : addPrefixToPaths) {
-                pos = 0;
-                while ((pos = result.find(pattern, pos)) != std::string::npos) {
-                    bool alreadyPrefixed = (pos >= prefix.length() &&
-                        result.substr(pos - prefix.length(), prefix.length()) == prefix);
-                    if (!alreadyPrefixed) {
-                        result.insert(pos, prefix);
-                        pos += prefix.length();
-                    }
-                    pos += pattern.length();
-                }
-            }
-        }
-
-        return result;
-    }
-};
 
 
 // Extensions to skip entirely (don't even call source-highlight)
@@ -285,15 +229,60 @@ static inline bool isElf32(const std::span<const std::byte> content)
     return std::to_integer<unsigned char>(content[EI_CLASS]) == ELFCLASS32;
 }
 
-// Two-layer rewrite (forward-declared above for NixPathTranslator).
-// Layer 1: pathMappings (OLD -> SYMLINK, byte-safe, covers every rewritten
-// closure ref, also where OLD and its replacement differ in length, like
-// glibc).  Layer 2: realPathMappings (SYMLINK -> REAL, structural).
+// Apply the two-layer mapping to a string.  Layer 1 (pathMappings,
+// byte-level, same-length: OLD -> SYMLINK, covers every rewritten closure
+// ref, also where OLD and its replacement differ in length, like glibc)
+// always applies.  Layer 2 (realPathMappings, structural, any length:
+// SYMLINK -> REAL) applies where the string can be resized (scripts, ELF
+// sections via patchelf), and takes it on to a direct real-path reference.
+// A SYMLINK without a Layer 2 entry stays, and the kernel resolves it at
+// runtime.
 static std::string applyLayeredRewrite(std::string str)
 {
     applyMappings(str, pathMappings);
     applyMappings(str, realPathMappings);
     return str;
+}
+
+// Put the installation prefix before every `pattern` that does not have it
+// yet.  One pass, building the result as it goes.
+static std::string addPrefix(const std::string& str, const std::string& pattern)
+{
+    std::string result;
+    result.reserve(str.size() + str.size() / 8);
+
+    size_t from = 0;
+    size_t pos;
+    while ((pos = str.find(pattern, from)) != std::string::npos) {
+        result.append(str, from, pos - from);
+        bool alreadyPrefixed = pos >= prefix.length() &&
+            str.compare(pos - prefix.length(), prefix.length(), prefix) == 0;
+        if (!alreadyPrefixed) {
+            result += prefix;
+        }
+        result += pattern;
+        from = pos + pattern.length();
+    }
+    result.append(str, from, std::string::npos);
+    return result;
+}
+
+// Translate every path in a text for where it is installed: the two-layer
+// rewrite, then the prefix for what is still a raw /nix/store/ path (not
+// in either mapping table) and for /nix/var/ and the other caller-supplied
+// patterns.
+static std::string translatePaths(const std::string& text)
+{
+    std::string result = applyLayeredRewrite(text);
+    if (prefix.empty()) {
+        return result;
+    }
+
+    result = addPrefix(result, "/nix/store/");
+    for (const auto& pattern : addPrefixToPaths) {
+        result = addPrefix(result, pattern);
+    }
+    return result;
 }
 
 // Unified store path transformation for STRUCTURAL rewrites (any length).
@@ -430,22 +419,9 @@ static std::vector<std::byte> patchShebangOnly(const std::span<const std::byte> 
         return {content.begin(), content.end()};
     }
 
-    // Apply the two-layer rewrite (Layer 1: OLD -> SYMLINK; Layer 2:
-    // SYMLINK -> REAL for same-length pairs).  Shebang text is
-    // length-flexible so both layers are safe here.
-    std::string newShebang = applyLayeredRewrite(shebang);
-
-    // Add prefix to any remaining /nix/store paths (cutoff packages,
-    // paths not in the closure).
-    size_t pos = 2;  // Skip #!
-    while ((pos = newShebang.find("/nix/store/", pos)) != std::string::npos) {
-        if (pos < prefix.length() ||
-            newShebang.substr(pos - prefix.length(), prefix.length()) != prefix) {
-            newShebang.insert(pos, prefix);
-            pos += prefix.length();
-        }
-        pos += 11;  // Skip "/nix/store/"
-    }
+    // The two-layer rewrite, then the prefix for what is still a raw
+    // /nix/store/ path.  Shebang text may change length, so both are safe.
+    std::string newShebang = addPrefix(applyLayeredRewrite(shebang), "/nix/store/");
 
     if (newShebang != shebang) {
         debug("  shebang (fallback): %s -> %s\n", shebang.c_str(), newShebang.c_str());
@@ -457,19 +433,23 @@ static std::vector<std::byte> patchShebangOnly(const std::span<const std::byte> 
     return {content.begin(), content.end()};
 }
 
-// Patch source file content using source-highlight
-// Strings AND comments (including shebangs) are patched via NixPathTranslator
-static std::vector<std::byte> patchSource(
-    const std::span<const std::byte> content,
-    const std::string& langFile)
+// Patch a script: every path in it, wherever it stands.
+//
+// This used to go through source-highlight to reach string literals and
+// comments only.  It was handed the file as a single line, though, and so
+// the first "#" (the shebang, as a rule) made everything after it one
+// comment: every path of an ordinary script was translated anyway.  A file
+// without an early "#" was really tokenised, each token by a search to the
+// end of the file: 25 seconds for 80 kB, quadratic from there.  Translating
+// the whole text gives the ordinary script the same bytes in one pass.
+static std::vector<std::byte> patchSource(const std::span<const std::byte> content)
 {
-    if (prefix.empty() || langFile.empty()) {
+    if (prefix.empty()) {
         return std::vector<std::byte>(content.begin(), content.end());
     }
 
     std::string str(reinterpret_cast<const char*>(content.data()), content.size());
-    NixPathTranslator translator;
-    std::string patched = patchSourceStrings(str, langFile, translator);
+    std::string patched = translatePaths(str);
 
     if (patched != str) {
         std::vector<std::byte> result(patched.size());
@@ -513,12 +493,12 @@ static std::vector<std::byte> patchContent(
     std::string str(reinterpret_cast<const char*>(content.data()), content.size());
     std::string langFile = detectLanguageFromFile(filename, str);
 
-    // === SOURCE PATCHING (strings + comments including shebangs) ===
+    // === SCRIPT PATCHING (every path, the shebang's among them) ===
     std::vector<std::byte> result;
     if (!langFile.empty() && patchableLangFiles.count(langFile)) {
         debug("  patching source %s (%zu bytes, lang=%s)\n",
               path.c_str(), content.size(), langFile.c_str());
-        result = patchSource(content, langFile);
+        result = patchSource(content);
     } else if (hasShebang(content)) {
         // Fallback: patch shebang only when language detection fails
         // This handles scripts with unusual interpreters (e.g., ld.so)
@@ -555,13 +535,14 @@ static void showHelp(const char* progName)
               << "                       full-path length (safe for byte substitution).\n"
               << "  --real-mappings FILE Layer 2 (structural) mappings — applied after\n"
               << "                       Layer 1 on ELF interp/RPATH, NAR symlink targets,\n"
-              << "                       script literals, and shebangs.  Any length OK.\n"
+              << "                       scripts, and shebangs.  Any length OK.\n"
               << "                       Typically maps SYMLINK -> REAL to skip a runtime\n"
               << "                       symlink hop for length-preservable references.\n"
               << "  --self-mapping MAP   Self-reference (populates only Layer 1; format:\n"
               << "                       \"OLD_PATH NEW_PATH\")\n"
-              << "  --add-prefix-to PATH Additional path pattern to prefix in script strings\n"
-              << "  --add-lang LANG      Additional language to patch (e.g., python.lang, json.lang)\n"
+              << "  --add-prefix-to PATH Additional path pattern to prefix in scripts\n"
+              << "  --add-lang LANG      Additional language to patch like a shell script\n"
+              << "                       (e.g., python.lang, json.lang)\n"
               << "  --debug              Enable debug output\n"
               << "  --help               Show this help\n";
 }
