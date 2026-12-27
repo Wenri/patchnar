@@ -48,34 +48,32 @@ static std::vector<std::string> addPrefixToPaths = {"/nix/var/"};
 
 
 
-// Byte-level path mappings.  Applied only to raw NAR/ELF content buffers
+// Byte-level path mappings.  Applied to raw NAR/ELF content buffers
 // (applyPathMappings) where the substring at a given offset must be
 // replaced in place; requires OLD and NEW to be the same length so binary
-// offsets in ELF `.rodata` etc. stay stable.  On Android, NEW typically
-// points into the /data/data/com.termux.nix/nix/ symlink layer (real
-// filesystem, kernel-resolvable — needed for static ELFs whose .rodata
-// paths bypass the fakechroot LD_PRELOAD).
-// e.g. "/nix/store/abc...-bash-5.2" -> "/data/data/com.termux.nix/nix/xyz1..."
+// offsets in ELF `.rodata` etc. stay stable.  On Android, NEW is an alias
+// under /data/data/<app id>/@/: a real symlink the kernel resolves, which
+// is what a static ELF or a raw system call needs, as neither goes through
+// the path translation of the Android glibc.
+// e.g. "/nix/store/abc...-bash-5.2" -> "/data/data/a.x/@/xyz...bash-5.2"
 static std::map<std::string, std::string> pathMappings;
 
 // Structural path mappings.  Applied through length-flexible machinery
 // (patchelf setInterpreter / modifyRPath, NAR symlink target strings,
 // source-highlight for scripts, shebang text) so OLD and NEW may differ
-// in length.  Typically NEW is the full real filesystem path (under
+// in length.  NEW is the full real filesystem path (under
 // installationDir) — no symlink hop needed at runtime for interp/RPATH.
-// e.g. "/nix/store/abc...-bash-5.2" -> "/data/data/com.termux.nix/files/usr/nix/store/xyz...-bash-5.2"
+// e.g. "/data/data/a.x/@/xyz...bash-5.2" -> "/data/data/a.x/files/usr/nix/store/def...-bash-5.2"
 static std::map<std::string, std::string> realPathMappings;
 
 // Apply the two-layer mapping to a string.  Layer 1 (pathMappings,
 // byte-level, same-length: OLD -> SYMLINK) always applies.  Layer 2
 // (realPathMappings, structural, any length: SYMLINK -> REAL) applies
-// where the string can be resized (scripts, ELF sections via patchelf).
-// Same-length replacements collapse through both layers to a direct
-// real-path reference; cross-length replacements (e.g. glibc) stay at
-// SYMLINK after Layer 2 since realPathMappings has no entry, and the
-// kernel resolves the symlink at runtime.
+// where the string can be resized (scripts, ELF sections via patchelf),
+// and takes it on to a direct real-path reference.  A SYMLINK without a
+// Layer 2 entry stays, and the kernel resolves it at runtime.
 //
-// Forward-declared here — defined after `applyPathMappingsToString`.
+// Forward-declared here — defined after `applyMappings`.
 static std::string applyLayeredRewrite(std::string str);
 
 // Custom PreFormatter that translates Nix store paths in string literals
@@ -228,6 +226,24 @@ static void loadRealMappings(const std::string& filename)
     debug("patchnar: loaded %zu real path mappings\n", realPathMappings.size());
 }
 
+// Replace every occurrence of each OLD by its NEW, one mapping after the
+// other.  Returns whether anything changed.
+static bool applyMappings(std::string& str,
+                          const std::map<std::string, std::string>& mappings)
+{
+    bool modified = false;
+
+    for (const auto& [oldPath, newPath] : mappings) {
+        size_t pos = 0;
+        while ((pos = str.find(oldPath, pos)) != std::string::npos) {
+            str.replace(pos, oldPath.length(), newPath);
+            pos += newPath.length();
+            modified = true;
+        }
+    }
+    return modified;
+}
+
 // Apply path mappings to content (byte-level find-and-replace).
 // Requires OLD and NEW full paths to be the same length so binary offsets
 // (ELF `.rodata` strings, etc.) stay stable.
@@ -237,38 +253,11 @@ static void applyPathMappings(std::vector<std::byte>& content)
 
     // Convert to string for easier manipulation
     std::string str(reinterpret_cast<const char*>(content.data()), content.size());
-    bool modified = false;
 
-    for (const auto& [oldPath, newPath] : pathMappings) {
-        size_t pos = 0;
-        while ((pos = str.find(oldPath, pos)) != std::string::npos) {
-            str.replace(pos, oldPath.length(), newPath);
-            pos += newPath.length();
-            modified = true;
-        }
-    }
-
-    if (modified) {
+    if (applyMappings(str, pathMappings)) {
         auto bytes = std::as_bytes(std::span(str));
         content.assign(bytes.begin(), bytes.end());
     }
-}
-
-// Apply BYTE-LEVEL path mappings (Layer 1) to a string.  Same semantics
-// as `applyPathMappings(content)` but operating on `std::string` — used
-// as the first stage of the layered rewrite in `applyLayeredRewrite`.
-static std::string applyPathMappingsToString(std::string str)
-{
-    if (pathMappings.empty()) return str;
-
-    for (const auto& [oldPath, newPath] : pathMappings) {
-        size_t pos = 0;
-        while ((pos = str.find(oldPath, pos)) != std::string::npos) {
-            str.replace(pos, oldPath.length(), newPath);
-            pos += newPath.length();
-        }
-    }
-    return str;
 }
 
 // Check if content is an ELF file
@@ -296,48 +285,14 @@ static inline bool isElf32(const std::span<const std::byte> content)
     return std::to_integer<unsigned char>(content[EI_CLASS]) == ELFCLASS32;
 }
 
-// Replace occurrences of old path with new path in string
-static std::string replaceAll(std::string str,
-                              const std::string& from,
-                              const std::string& to)
-{
-    if (from.empty())
-        return str;
-
-    size_t pos = 0;
-    while ((pos = str.find(from, pos)) != std::string::npos) {
-        str.replace(pos, from.length(), to);
-        pos += to.length();
-    }
-    return str;
-}
-
-// Apply STRUCTURAL path mappings to a string (Layer 2: SYMLINK -> REAL,
-// any length).  Used inside applyLayeredRewrite; not called directly.
-static std::string applyRealPathMappingsToString(std::string str)
-{
-    if (realPathMappings.empty()) return str;
-
-    for (const auto& [oldPath, newPath] : realPathMappings) {
-        size_t pos = 0;
-        while ((pos = str.find(oldPath, pos)) != std::string::npos) {
-            str.replace(pos, oldPath.length(), newPath);
-            pos += newPath.length();
-        }
-    }
-    return str;
-}
-
 // Two-layer rewrite (forward-declared above for NixPathTranslator).
 // Layer 1: pathMappings (OLD -> SYMLINK, byte-safe, covers every rewritten
-// closure ref including cross-length pairs like glibc).
-// Layer 2: realPathMappings (SYMLINK -> REAL, structural, same-length pairs
-// only — cross-length pairs stay at SYMLINK and rely on kernel-level
-// symlink resolution at runtime).
+// closure ref, also where OLD and its replacement differ in length, like
+// glibc).  Layer 2: realPathMappings (SYMLINK -> REAL, structural).
 static std::string applyLayeredRewrite(std::string str)
 {
-    str = applyPathMappingsToString(std::move(str));
-    str = applyRealPathMappingsToString(std::move(str));
+    applyMappings(str, pathMappings);
+    applyMappings(str, realPathMappings);
     return str;
 }
 

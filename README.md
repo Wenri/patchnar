@@ -10,8 +10,7 @@ Based on [patchelf](https://github.com/NixOS/patchelf) and uses it as a library 
 - **ELF patching**: Modifies interpreters and RPATH for Android glibc compatibility
 - **Symlink patching**: Adds installation prefix to `/nix/store/` symlink targets
 - **Script patching**: Uses GNU Source-highlight for string-aware shebang and path patching
-- **Hash mapping**: Substitutes store path hashes for inter-package reference updates
-- **Parallel processing**: TBB parallel_pipeline for concurrent patching with automatic backpressure
+- **Path mapping**: Rewrites references to other store paths, in two layers (see below)
 
 ## Architecture
 
@@ -42,18 +41,18 @@ These are set at build time via `configure`:
 
 | Configure Option | Description |
 |------------------|-------------|
-| `--with-install-prefix=PATH` | Installation prefix (e.g., `/data/data/com.termux.nix/files/usr`) |
-| `--with-old-glibc=PATH` | Standard glibc path to replace (required) |
+| `--with-install-prefix=PATH` | Installation prefix (e.g., `/data/data/com.termux.nix/files/usr`, required) |
 | `--with-source-highlight-data-dir=DIR` | Path to `.lang` files (auto-detected) |
 
 ### Runtime Options
 
 | Option | Description |
 |--------|-------------|
-| `--glibc PATH` | Android glibc store path (replacement for compile-time old-glibc) |
-| `--mappings FILE` | Hash mappings file (format: `OLD_PATH NEW_PATH` per line) |
-| `--self-mapping MAP` | Self-reference mapping (`OLD_PATH NEW_PATH`) |
-| `--add-prefix-to PATH` | Path pattern to prefix in scripts (e.g., `/nix/var/`). Repeatable. |
+| `--mappings FILE` | Layer 1, byte level: `OLD_PATH NEW_PATH` per line, both of the same length. Applied to all content, ELF `.rodata` included. |
+| `--real-mappings FILE` | Layer 2, structural: `OLD_PATH NEW_PATH` per line, any length. Applied after layer 1 to ELF interpreter and RPATH, symlink targets, script strings and shebangs. |
+| `--self-mapping MAP` | The path being patched and its new one (`OLD_PATH NEW_PATH`), layer 1 only |
+| `--add-prefix-to PATH` | Path pattern to prefix in scripts, besides `/nix/var/`. Repeatable. |
+| `--add-lang LANG` | Another Source-highlight language to patch strings in, besides `sh.lang` and `zsh.lang`. Repeatable. |
 | `--debug` | Enable debug output |
 | `--help` | Show help with compile-time constants |
 
@@ -61,12 +60,13 @@ These are set at build time via `configure`:
 
 ```console
 $ nix-store --dump /nix/store/abc123-hello | patchnar \
-    --glibc /nix/store/xyz789-glibc-android-2.40 \
-    --mappings hash-mappings.txt \
+    --mappings mappings.txt \
+    --real-mappings real-mappings.txt \
+    --self-mapping "/nix/store/abc123-hello /nix/store/def456-hello" \
     > patched-hello.nar
 
 # Check compile-time constants
-$ patchnar --help 2>&1 | grep -E "(install-prefix|old-glibc):"
+$ patchnar --help 2>&1 | grep -E "(prefix|source-highlight):"
 ```
 
 ## Building
@@ -81,8 +81,7 @@ Requires:
 ```console
 ./bootstrap.sh
 ./configure \
-  --with-install-prefix=/data/data/com.termux.nix/files/usr \
-  --with-old-glibc=/nix/store/xxx-glibc-2.40
+  --with-install-prefix=/data/data/com.termux.nix/files/usr
 make
 sudo make install
 ```
@@ -93,39 +92,60 @@ sudo make install
 nix build
 # The Nix build automatically passes:
 #   --with-install-prefix=${installationDir}
-#   --with-old-glibc=${gcc14Stdenv.cc.libc}
 ```
 
 ## How It Works
+
+### Path Mapping
+
+A patched package has to name the patched forms of its dependencies, in a
+way the kernel can resolve: a static program or a raw system call does not
+go through the path translation of the Android glibc.
+
+- **Layer 1** (`--mappings`) replaces a store path by a path of the same
+  length, byte for byte, wherever it occurs. The caller maps each dependency
+  to an alias outside the store, a symlink to its patched form, so offsets in
+  binaries stay as they are.
+- **Layer 2** (`--real-mappings`) then replaces that alias by the real path
+  of the patched form wherever the length may change: ELF interpreter and
+  RPATH, symlink targets, strings in scripts, shebangs.
+
+The standard glibc and its Android replacement are one more pair in these
+tables. What is left as a plain `/nix/store/` path in those resizable places
+gets the installation prefix.
 
 ### ELF Patching
 
 For regular ELF files:
 1. Sets interpreter to `$PREFIX/nix/store/.../ld-linux.so`
-2. Modifies RPATH to include prefix and substitute glibc paths
-3. Applies hash mapping to update inter-package store references
+2. Rewrites each RPATH entry
+3. Applies layer 1 to the whole file
 
 ### Symlink Patching
 
-For symlinks pointing to `/nix/store/`:
-1. Adds installation prefix to target
-2. Applies hash mapping to update store path references
+For symlinks pointing to `/nix/store/`: maps the target through both layers
+and adds the installation prefix.
 
 ### Script Patching
 
 For shell scripts (detected via shebang or `.sh` extension):
 1. Uses GNU Source-highlight to tokenize as shell script
-2. Only modifies paths inside string literals (preserves code structure)
-3. Adds prefix to `/nix/store/` and other configured paths
-4. Applies hash mapping to update store references
+2. Only modifies paths inside string literals and comments, the shebang
+   among them (preserves code structure)
+3. Maps them through both layers, then adds the prefix to `/nix/store/` and
+   the other configured paths
+4. Applies layer 1 to the whole file
+
+A file with a shebang in another language gets its shebang patched and
+layer 1.
 
 ## Integration with nix-on-droid
 
 patchnar is designed for [nix-on-droid](https://github.com/nix-community/nix-on-droid) to enable NixOS-style package grafting on Android:
 
 1. Build packages using standard nixpkgs binary cache
-2. At install time, patch NAR streams to use Android-compatible glibc
-3. Recursive dependency patching via hash mapping ensures all references are updated
+2. Patch a copy of each store path in the environment's closure, as a NAR stream
+3. The two mapping layers point each copy at the copies of its dependencies
 
 ## License
 
