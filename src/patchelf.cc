@@ -1326,8 +1326,15 @@ void ElfFile<ElfFileParamNames>::rewriteSections(bool force)
         debug("replacing section '%s' with size %d\n",
             i.first.c_str(), i.second.size());
 
-    if (rdi(hdr()->e_type) == ET_DYN) {
-        debug("this is a dynamic library\n");
+    /* An executable grows by pages in front of its first one, and nothing can
+       be mapped at address 0. Go's own linker starts at the second page, which
+       leaves no room, so what does not fit goes to the end, as in a library. */
+    bool startsTooLow = std::any_of(phdrs.begin(), phdrs.end(), [this](const Elf_Phdr & phdr) {
+        return rdi(phdr.p_type) == PT_LOAD && rdi(phdr.p_vaddr) < 2 * getPageSize();
+    });
+
+    if (rdi(hdr()->e_type) == ET_DYN || (rdi(hdr()->e_type) == ET_EXEC && startsTooLow)) {
+        debug("this is a dynamic library, or an executable without room in front\n");
         rewriteSectionsLibrary();
     } else if (rdi(hdr()->e_type) == ET_EXEC) {
         debug("this is an executable\n");

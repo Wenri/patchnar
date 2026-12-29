@@ -63,6 +63,16 @@ test "$((original_load - modified_load))" -eq 4096
 check_runs ./main
 echo "PASS: executable grows by one page"
 
+# Go's own linker lets a program begin at the second of its 64 KiB pages.  One
+# more in front would be at address 0, where nothing can be mapped, so such an
+# executable grows at its end, as a library does.
+$CC -fno-pie -no-pie main.c -L. -Wl,-rpath-link,. -lfoo \
+    -Wl,-Ttext-segment=0x10000 -o main-low
+"$PATCHELF" --page-size 65536 --set-rpath "$(printf '%0800d' 0)" main-low
+test "$(($(first_load_addr main-low)))" -eq 65536
+check_runs ./main-low
+echo "PASS: executable without a page in front grows at its end"
+
 # With an RPATH already present, this moves .dynstr without moving .dynamic.
 # The oversized page leaves padding between LOADs that strip removes.  With
 # the 64 KiB page, the replacement needs more than one additional page, so
