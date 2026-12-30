@@ -26,17 +26,30 @@ build() {
 }
 build fixed -static -fno-pie -no-pie
 build pie -static-pie -fPIE
-build relro -static -fno-pie -no-pie -Wl,-z,stack-size=65536
-# LLVM's linker writes no notes.  Without any, the detours take the place of
-# another entry.
-"$READELF" -lW relro | awk '$2 ~ /^0x/ { if ($1 == "NOTE") print 64 + n * 56; n++ }' |
-    while read -r at; do
-        printf '\005' | dd of=relro bs=1 seek="$at" conv=notrunc 2> /dev/null
-    done
-if "$READELF" -lW relro | grep -q NOTE; then fail "there is a note"; fi
+
+# Make the entries of a type in the program header ones that mean nothing.
+blot() {
+    "$READELF" -lW "$2" |
+        awk -v type="$1" '$2 ~ /^0x/ { if ($1 == type) print 64 + n * 56; n++ }' |
+        while read -r at; do
+            printf '\005' | dd of="$2" bs=1 seek="$at" conv=notrunc 2> /dev/null
+        done
+    if has "$2" "$1"; then fail "$2 still has $1"; fi
+}
+has() { "$READELF" -lW "$1" | grep -q "^ *$2 "; }
+
+# LLVM's linker writes no notes: the detours take the place of another entry.
+build relro -static -fno-pie -no-pie
+blot NOTE relro
+build stack -static -fno-pie -no-pie
+blot NOTE stack; blot GNU_RELRO stack
+# And here none is left, since musl takes the stacks of threads from this one.
+build none -static -fno-pie -no-pie -Wl,-z,stack-size=65536
+blot NOTE none; blot GNU_RELRO none
+
 $CC -shared -nostdlib -o lib.so -x c /dev/null
 
-for program in fixed pie relro; do
+for program in fixed pie relro stack; do
     echo "== $program"
     if ./$program > before 2>&1; then fail "$program passes without the patch"; fi
     "$PATCHELF" --android-syscalls --output $program.new $program
@@ -55,8 +68,9 @@ for program in fixed pie relro; do
     cmp $program.new $program.twice || fail "$program: patched twice"
 done
 
-# musl takes the stack size of threads from this entry.
-"$READELF" -lW relro.new | grep -q 'GNU_STACK.* 0x010000 ' || fail "the stack size is gone"
+has relro.new GNU_STACK || fail "relro: the entry for the stack is gone"
+"$PATCHELF" --android-syscalls --output none.new none
+has none.new 'GNU_STACK .* 0x010000 .*' || fail "none: the stack size is gone"
 
 if "$PATCHELF" --android-syscalls lib.so 2> message; then fail "a library was patched"; fi
 grep -q "not a static program" message || fail "message: $(cat message)"

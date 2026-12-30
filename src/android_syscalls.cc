@@ -232,8 +232,12 @@ public:
 
     [[nodiscard]] std::optional<Room> findRoom() const
     {
+        /* musl makes nothing of RELRO in a static program, and glibc's have a
+           note.  The entry for the stack is the last choice: without it a
+           kernel before 5.8 makes all memory that is readable executable, and
+           Android does not let an app have that for every file.  musl also
+           takes the size of its threads' stacks from it. */
         auto isSpare = [] (const Elf64_Phdr & phdr, uint32_t type) {
-            /* musl takes the size of its threads' stacks from this one. */
             return phdr.p_type == type
                 && (type != PT_GNU_STACK || (!phdr.p_memsz && !(phdr.p_flags & PF_X)));
         };
@@ -241,7 +245,7 @@ public:
         uint64_t end = 0, offset = (file.size() + 15) & ~uint64_t(15);
         for (auto & phdr : phdrs)
             if (phdr.p_type == PT_LOAD) end = std::max(end, phdr.p_vaddr + phdr.p_memsz);
-        for (uint32_t type : {PT_NULL, PT_NOTE, PT_GNU_STACK, PT_GNU_RELRO})
+        for (uint32_t type : {PT_NULL, PT_NOTE, PT_GNU_RELRO, PT_GNU_STACK})
             for (size_t i = phdrs.size(); i-- > 0; )
                 if (isSpare(phdrs[i], type))
                     return Room{i, ((end + page - 1) & ~(page - 1)) + offset % page, offset};
