@@ -45,6 +45,7 @@
 
 #include "elf.h"
 #include "patchelf.h"
+#include "android_syscalls.h"
 
 #ifndef PACKAGE_STRING
 #define PACKAGE_STRING "patchelf"
@@ -3028,6 +3029,7 @@ static bool noDefaultLib = false;
 static bool printExecstack = false;
 static bool clearExecstack = false;
 static bool setExecstack = false;
+static bool androidSyscalls = false;
 
 template<class ElfFile>
 static void patchElf2(ElfFile && elfFile, const FileContents & fileContents, const std::string & fileName)
@@ -3088,7 +3090,14 @@ static void patchElf2(ElfFile && elfFile, const FileContents & fileContents, con
     if (renameDynamicSymbols)
         elfFile.renameDynamicSymbols(symbolsToRename);
 
-    if (elfFile.isChanged()){
+    if (androidSyscalls) {
+        auto calls = answerBlockedSyscalls(*elfFile.fileContents);
+        if (!calls) error("not a static program for arm64");
+        debug("%u system calls, %u answered, %u checked, %u left\n",
+              calls->total, calls->answered, calls->checked, calls->left);
+    }
+
+    if (elfFile.isChanged() || androidSyscalls){
         writeFile(fileName, elfFile.fileContents);
     } else if (alwaysWrite) {
         debug("not modified, but alwaysWrite=true\n");
@@ -3152,6 +3161,7 @@ static void showHelp(const std::string & progName)
   [--print-execstack]\t\tPrints whether the object requests an executable stack\n\
   [--clear-execstack]\n\
   [--set-execstack]\n\
+  [--android-syscalls]\t\tLet a static program for arm64 answer the system calls that Android blocks\n\
   [--rename-dynamic-symbols NAME_MAP_FILE]\tRenames dynamic symbols. The map file should contain two symbols (old_name new_name) per line\n\
   [--no-clobber-old-sections]\t\tDo not clobber old section values - only use when the binary expects to find section info at the old location.\n\
   [--output FILE]\n\
@@ -3270,6 +3280,9 @@ static int mainWrapped(int argc, char * * argv)
         }
         else if (arg == "--set-execstack") {
             setExecstack = true;
+        }
+        else if (arg == "--android-syscalls") {
+            androidSyscalls = true;
         }
         else if (arg == "--output") {
             if (++i == argc) error("missing argument");

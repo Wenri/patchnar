@@ -11,6 +11,7 @@ Based on [patchelf](https://github.com/NixOS/patchelf) and uses it as a library 
 - **Symlink patching**: Adds installation prefix to `/nix/store/` symlink targets
 - **Script patching**: Translates every store path in a shell script, the shebang's among them
 - **Path mapping**: Rewrites references to other store paths, in two layers (see below)
+- **Static programs**: Lets those for arm64 answer the system calls that Android blocks
 
 ## Architecture
 
@@ -129,6 +130,43 @@ For regular ELF files:
 1. Sets interpreter to `$PREFIX/nix/store/.../ld-linux.so`
 2. Rewrites each RPATH entry
 3. Applies layer 1 to the whole file
+
+### Static Programs
+
+Android kills an app's process for a system call that its filter for apps
+does not let through. The Android glibc answers those in a `SIGSYS` handler. A
+static program brings its own libc, and a handler alone would not save it:
+libcs make some of these calls with all signals blocked (glibc
+`set_robust_list` in every new thread and child process, musl `setgid`).
+
+patchnar therefore changes the code of static arm64 programs, position
+independent or not. On arm64 a system call is one instruction, `svc #0`, with
+the number in `x8`:
+
+- If the number is loaded right before it and is a blocked one, the `svc`
+  becomes its answer: `mov x0, #0` for `setgid` and its relatives, else
+  `mov x0, #-ENOSYS`.
+- If the number is not certain, the instruction before the `svc` becomes a jump
+  to a detour. That looks the number up, and goes back to the `svc` or, with
+  the answer, behind it. `accept` becomes `accept4`.
+
+The `svc` stays at its address, because programs compare it with where a
+signal hit them (`pthread_cancel` in glibc and musl, QEMU). Nothing but `x0`
+changes, neither the flags nor what Go keeps below the stack. The detours are a
+segment at the end of the file, whose program header entry replaces a note or
+another one that is not needed at run time.
+
+The list of blocked calls is that of Android 12, the strictest version from 12
+to 17. A patched program always gets these answers, also as root and on another
+system. Code that a program generates at run time is not changed.
+
+For a single file, such as a downloaded program, `patchelf` does the same:
+
+```console
+$ patchelf --android-syscalls ./program
+```
+
+This has to be the last change to the file: `strip` would drop the detours.
 
 ### Symlink Patching
 

@@ -10,6 +10,7 @@
 #endif
 
 #include "nar.h"
+#include "android_syscalls.h"
 #include "elf.h"
 #include "patchelf.h"
 
@@ -529,6 +530,10 @@ static std::vector<std::byte> patchElfContent(
         }
 
         elfFile.rewriteSections();
+
+        if (auto calls = answerBlockedSyscalls(*elfFile.fileContents))
+            debug("  static: %u system calls, %u answered, %u checked, %u left\n",
+                  calls->total, calls->answered, calls->checked, calls->left);
 
         // Convert back to std::byte
         auto bytes = std::as_bytes(std::span(*elfFile.fileContents));

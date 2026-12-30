@@ -21,6 +21,7 @@ TESTS = \
 	test-hash-mappings.sh \
 	test-symlink-patching.sh \
 	test-store-hashes.sh \
+	test-static-syscalls.sh \
 	test-language-detection.sh \
 	test-bun-natives.sh \
 	test-bun-clean.sh
@@ -30,7 +31,7 @@ TEST_EXTENSIONS = .sh
 SH_LOG_COMPILER = $(SHELL)
 
 # Distribute test files
-EXTRA_DIST = $(TESTS) test-helper.sh bun-clean-fixture.c
+EXTRA_DIST = $(TESTS) test-helper.sh bun-clean-fixture.c static-syscalls-fixture.c
 
 # Clean up test artifacts
 clean-local:
